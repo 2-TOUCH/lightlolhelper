@@ -1,0 +1,11 @@
+﻿target/
+tests/
+*.log
+
+dist/
+src/lib.rs
+src/bin/
+release/
+
+installer/target/
+
