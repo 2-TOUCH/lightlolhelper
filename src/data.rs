@@ -107,11 +107,31 @@ struct Player {
     #[serde(default)]
     team: String,
     #[serde(default)]
+    level: u32,
+    #[serde(default)]
     is_dead: bool,
     #[serde(default)]
     scores: Scores,
     #[serde(default)]
     items: Vec<Item>,
+    #[serde(default)]
+    summoner_spells: SummonerSpells,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SummonerSpells {
+    #[serde(default)]
+    summoner_spell_one: SpellInfo,
+    #[serde(default)]
+    summoner_spell_two: SpellInfo,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SpellInfo {
+    #[serde(default)]
+    display_name: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -164,6 +184,9 @@ pub struct LiveStats {
     /// Estimated team gold difference (our team minus enemy), based on item
     /// values from Data Dragon + CS and kill gold approximations.
     pub gold_diff_est: f64,
+    /// (champion name, summoner spell display name, champion level) for every
+    /// enemy player, used by the manual spell-cooldown buttons.
+    pub enemy_spells: Vec<(String, String, u32)>,
 }
 
 impl LiveStats {
@@ -233,6 +256,28 @@ fn to_stats(data: &AllGameData) -> LiveStats {
             .map(|p| p.champion_name.clone())
             .collect()
     };
+    let enemy_spells: Vec<(String, String, u32)> = if my_team.is_empty() {
+        Vec::new()
+    } else {
+        let mut v = Vec::new();
+        for p in data
+            .all_players
+            .iter()
+            .filter(|p| p.team != my_team && !p.champion_name.is_empty())
+        {
+            for sp in [
+                &p.summoner_spells.summoner_spell_one.display_name,
+                &p.summoner_spells.summoner_spell_two.display_name,
+            ] {
+                let name = sp.trim();
+                let lower = name.to_ascii_lowercase();
+                if !name.is_empty() && lower != "none" && !lower.contains("placeholder") {
+                    v.push((p.champion_name.clone(), name.to_string(), p.level));
+                }
+            }
+        }
+        v
+    };
     // Team gold estimate: item values + ~21g per CS + 300g per kill.
     let gold_diff_est = match ITEM_COSTS.get() {
         Some(costs) if !my_team.is_empty() => {
@@ -282,6 +327,7 @@ fn to_stats(data: &AllGameData) -> LiveStats {
         enemies,
         dead_enemies,
         gold_diff_est,
+        enemy_spells,
     }
 }
 

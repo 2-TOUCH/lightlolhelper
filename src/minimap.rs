@@ -564,9 +564,12 @@ pub fn update(
     //    enemy templates. This replaces independent full-map searches.
     let rad = d_px as f32;
     let mut offs: Vec<(i32, i32)> = Vec::new();
-    for k in 0..48 {
-        let a = k as f32 * std::f32::consts::TAU / 48.0;
-        for m in [0.46f32, 0.5, 0.54] {
+    // 32 angles x 2 radii (was 48 x 3): same ring test, ~2.2x fewer samples —
+    // this convolution runs for every scan position and dominates the frame
+    // time when many champions are visible.
+    for k in 0..32 {
+        let a = k as f32 * std::f32::consts::TAU / 32.0;
+        for m in [0.48f32, 0.52] {
             offs.push(((rad * m * a.cos()).round() as i32, (rad * m * a.sin()).round() as i32));
         }
     }
@@ -701,9 +704,9 @@ pub fn update(
                             }
                         }
                     }
-                    dx += 2;
+                    dx += 3;
                 }
-                dy += 2;
+                dy += 3;
             }
         }
         extra.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -838,12 +841,30 @@ pub fn update(
                     && (g.y - cand_py).abs() < 0.05
             });
             let bonus = if prior { 0.10f32 } else { 0.0 };
-            let mut cb = -2.0f32;
+            // Center sample first: skip the 25-position refinement for
+            // templates that are already far behind the leader.
+            let center = ncc_at_mask(
+                &padded,
+                p_w,
+                (cx - half + pad) as usize,
+                (cy - half + pad) as usize,
+                d_px,
+                tg,
+                &valid,
+            );
+            if center + bonus + 0.22 < best_rank {
+                second = second.max(center + bonus);
+                continue;
+            }
+            let mut cb = center;
             let mut cbx = cx;
             let mut cby = cy;
-            for dy in -r..=r {
+            for dy in -2..=2 {
                 let yy = cy + dy - half + pad;
-                for dx in -r..=r {
+                for dx in -2..=2 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
                     let xx = cx + dx - half + pad;
                     let s = ncc_at_mask(
                         &padded,

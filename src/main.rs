@@ -7,7 +7,9 @@
 //
 // Reads only Riot's official Live Client Data API on https://127.0.0.1:2999.
 
+mod chat_ocr;
 mod data;
+mod icons;
 mod minimap;
 mod pixels;
 
@@ -50,6 +52,18 @@ struct Config {
     auto_borderless: bool,
     /// Minimap last-seen ghost markers on/off.
     ghosts: bool,
+    /// Opacity of the minimap ghost markers (30-255).
+    ghost_opacity: u8,
+    /// Manual summoner spell cooldown buttons on/off.
+    spell_timers: bool,
+    /// Opacity of the spell timer strip (30-255), independent of the panel.
+    spell_opacity: u8,
+    /// Text colour (countdown digits) of the spell timer strip.
+    spell_fg: [u8; 3],
+    /// Size multiplier of the spell timer strip (0.5-2.0).
+    spell_scale: f32,
+    /// Auto-start spell timers from chat OCR (spell-cooldown chat lines).
+    chat_ocr: bool,
     /// Show estimated team gold difference (items + CS estimate).
     gold_diff: bool,
     cs_pm: bool,
@@ -72,6 +86,12 @@ impl Default for Config {
             box_h: 0.0,
             auto_borderless: false,
             ghosts: true,
+            ghost_opacity: 255,
+            spell_timers: true,
+            spell_opacity: 230,
+            spell_fg: [238, 244, 250],
+            spell_scale: 1.0,
+            chat_ocr: true,
             gold_diff: true,
             cs_pm: true,
             gold_pm: true,
@@ -179,6 +199,9 @@ fn load_config() -> Config {
         }
     }
     cfg.opacity = cfg.opacity.clamp(30, 255);
+    cfg.ghost_opacity = cfg.ghost_opacity.clamp(30, 255);
+    cfg.spell_opacity = cfg.spell_opacity.clamp(30, 255);
+    cfg.spell_scale = cfg.spell_scale.clamp(0.5, 2.0);
     cfg.font_scale = cfg.font_scale.clamp(0.7, 2.0);
     cfg.box_w = cfg.box_w.clamp(0.0, 1200.0);
     cfg.box_h = cfg.box_h.clamp(0.0, 900.0);
@@ -220,6 +243,14 @@ fn demo_stats(tick: &mut f64) -> LiveStats {
         enemies: Vec::new(),
         dead_enemies: Vec::new(),
         gold_diff_est: 1250.0,
+        enemy_spells: vec![
+            ("Karthus".to_string(), "Flash".to_string(), 9),
+            ("Karthus".to_string(), "Unleashed Teleport".to_string(), 9),
+            ("Yuumi".to_string(), "Ignite".to_string(), 9),
+            ("Shaco".to_string(), "Smite".to_string(), 9),
+            ("Sett".to_string(), "Flash".to_string(), 9),
+            ("Vayne".to_string(), "Heal".to_string(), 9),
+        ],
     }
 }
 
@@ -338,7 +369,7 @@ mod overlay {
         CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC, DeleteObject, Ellipse,
         EndPaint, FillRect, GetDC, GetStockObject, HBRUSH, HFONT, InvalidateRect,
         OUT_DEFAULT_PRECIS, PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor,
-        TRANSPARENT, TextOutW,
+        SetDIBitsToDevice, TRANSPARENT, TextOutW,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::Foundation::{POINT, SIZE};
@@ -348,14 +379,15 @@ mod overlay {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         LoadCursorW, SetCursor, IDC_ARROW, IDC_SIZENWSE, WM_SETCURSOR,
     };
-    use windows_sys::Win32::Graphics::Gdi::{DrawTextW, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER};
+    use windows_sys::Win32::Graphics::Gdi::{DrawTextW, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetForegroundWindow,
-        GetMessageW, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsIconic, IsWindowVisible,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow,
+        GetMessageW, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsIconic, IsWindowVisible, WM_MOUSEACTIVATE,
         KillTimer, LWA_ALPHA, MSG, PostQuitMessage, RegisterClassW, SWP_NOACTIVATE, SWP_NOSIZE,
         SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
         ULW_ALPHA, UpdateLayeredWindow,
-        ShowWindow, TranslateMessage, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        ShowWindow, TranslateMessage, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
         WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_APPWINDOW, WS_POPUP, SW_SHOWNOACTIVATE, SW_HIDE, GWL_EXSTYLE,
         LoadImageW, SendMessageW, WM_ACTIVATE, WM_SETICON, IMAGE_ICON, LR_DEFAULTCOLOR,
@@ -551,11 +583,41 @@ mod overlay {
                         if !demo && !DRAGGING.load(Ordering::Relaxed) {
                             if let Some((cx, cy, cw, ch)) = pixels::league_client_rect() {
                                 let (px, py) = *POS_PCT.lock().unwrap();
-                                let x = cx + (px * cw as f64).round() as i32;
-                                let y = cy + (py * ch as f64).round() as i32;
-                                let cfg_now = config().lock().unwrap().clone();
+                                let x0 = cx + (px * cw as f64).round() as i32;
+                                let y0 = cy + (py * ch as f64).round() as i32;
+                                let mut cfg_now = config().lock().unwrap().clone();
                                 let s = dpi_scale(hwnd) * cfg_now.font_scale;
                                 let lines_now = build_lines(&shared().lock().unwrap(), &cfg_now);
+                                // Auto-fit the height: when the set of shown
+                                // rows changes (e.g. champion level turned
+                                // off) or a saved manual height is bigger than
+                                // the content, drop the manual box_h and let
+                                // the panel size itself to the rows.
+                                {
+                                    let sig: String = lines_now
+                                        .iter()
+                                        .map(|(l, _, _)| l.clone())
+                                        .collect::<Vec<_>>()
+                                        .join("|");
+                                    static LAST_LINES_SIG: Mutex<String> =
+                                        Mutex::new(String::new());
+                                    let mut last = LAST_LINES_SIG.lock().unwrap();
+                                    let rows_changed = !last.is_empty() && *last != sig;
+                                    *last = sig;
+                                    drop(last);
+                                    let expected =
+                                        2.0 * CARD_MARGIN + 22.0 + lines_now.len() as f32 * LINE_STEP;
+                                    if cfg_now.box_h > 0.0
+                                        && (rows_changed || cfg_now.box_h > expected + 2.0)
+                                    {
+                                        cfg_now.box_h = 0.0;
+                                        {
+                                            let mut g = config().lock().unwrap();
+                                            g.box_h = 0.0;
+                                        }
+                                        save_config(&cfg_now);
+                                    }
+                                }
                                 let log_w = if cfg_now.box_w > 0.0 {
                                     cfg_now.box_w
                                 } else {
@@ -567,6 +629,10 @@ mod overlay {
                                 } else {
                                     lines_height(&lines_now, s)
                                 };
+                                // Keep the whole panel inside the game window so
+                                // the right-aligned values never fall off-screen.
+                                let x = x0.clamp(cx, (cx + cw - w).max(cx));
+                                let y = y0.clamp(cy, (cy + ch - h).max(cy));
                                 let mut lr = LAST_RECT.lock().unwrap();
                                 if *lr != Some((x, y, w, h)) {
                                     SetWindowPos(
@@ -629,6 +695,7 @@ mod overlay {
                         }
                     }
                     sync_ghost_slots();
+                    sync_spell_window(active);
                 }
                 0
             }
@@ -1170,7 +1237,7 @@ mod overlay {
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
-                SourceConstantAlpha: 255,
+                SourceConstantAlpha: config().lock().unwrap().ghost_opacity as u8,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
             let pt_dst = POINT { x, y };
@@ -1197,6 +1264,7 @@ mod overlay {
     /// Position/update the pool of small ghost windows from shared state.
     unsafe fn sync_ghost_slots() {
         let snap = shared().lock().unwrap().clone();
+        let ghost_op = config().lock().unwrap().ghost_opacity;
         let slots = GHOST_SLOTS.lock().unwrap().clone();
         let mut keys = SLOT_KEYS.lock().unwrap();
         if keys.len() != slots.len() {
@@ -1215,7 +1283,10 @@ mod overlay {
                     // Age is quantised to 5 s buckets so each ghost only
                     // re-uploads about once every five seconds.
                     let age = (g.age_s / 5) * 5;
-                    let key = format!("{rx},{ry},{rw},{rh},{:.4},{:.4},{age}", g.x, g.y);
+                    let key = format!(
+                        "{rx},{ry},{rw},{rh},{:.4},{:.4},{age},{ghost_op}",
+                        g.x, g.y
+                    );
                     if keys[i] != key {
                         keys[i] = key;
                         let size = minimap::ICON_DRAW as f32;
@@ -1356,6 +1427,860 @@ mod overlay {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Manual summoner spell cooldown buttons: one opaque, clickable button per
+    // enemy summoner spell on the left side of the game window. Clicking one
+    // starts that spell's base cooldown; the remaining time counts down on the
+    // button itself. No injection, no memory reading: the button press is the
+    // only trigger.
+    // -----------------------------------------------------------------------
+    const SPELL_W: i32 = 170;
+    const SPELL_ROW_H: i32 = 56;
+    const SPELL_PAD_Y: i32 = 4;
+    const SPELL_ICON: f32 = 46.0;
+    const SPELL_MAX_ROWS: usize = 10;
+    static SPELL_HWND: AtomicIsize = AtomicIsize::new(0);
+    static SPELL_SHOWN: AtomicBool = AtomicBool::new(false);
+    static SPELL_SCALE: Mutex<f32> = Mutex::new(1.0);
+    static SPELL_OPACITY: Mutex<u8> = Mutex::new(0);
+    static SPELL_SIG: Mutex<String> = Mutex::new(String::new());
+    /// Strip top-left as fractions of the League client area (set by dragging).
+    static SPELL_POS: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+    /// Drag state: 0 = none, 1 = moving (right-drag), 2 = resizing (corner).
+    static SPELL_DRAG_MODE: Mutex<u8> = Mutex::new(0);
+    static SPELL_DRAG_LAST: Mutex<(i32, i32)> = Mutex::new((0, 0));
+    static SPELL_DRAG_RESIZE: Mutex<(i32, f32, i32)> = Mutex::new((0, 1.0, 0));
+    static SPELL_DRAG_SCALE: Mutex<Option<f32>> = Mutex::new(None);
+    /// Left-button state: click vs drag is decided by how far the cursor moves.
+    static SPELL_LDOWN: AtomicBool = AtomicBool::new(false);
+    static SPELL_LSTART: Mutex<(i32, i32)> = Mutex::new((0, 0));
+    static SPELL_PENDING_ROW: Mutex<Option<usize>> = Mutex::new(None);
+    static SPELL_SUPPRESS_UP: AtomicBool = AtomicBool::new(false);
+
+    fn spell_pos_file() -> std::path::PathBuf {
+        let base = std::env::var("APPDATA").unwrap_or_else(|_| "C:\\".to_string());
+        std::path::PathBuf::from(base)
+            .join("lightlolhelper")
+            .join("spell_pos.json")
+    }
+
+    fn load_spell_pos() {
+        if let Ok(text) = std::fs::read_to_string(spell_pos_file()) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let (Some(x), Some(y)) = (v["x"].as_f64(), v["y"].as_f64()) {
+                    *SPELL_POS.lock().unwrap() = Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)));
+                }
+            }
+        }
+    }
+
+    fn save_spell_pos() {
+        if let Some((x, y)) = *SPELL_POS.lock().unwrap() {
+            let path = spell_pos_file();
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(path, format!("{{\"x\":{x:.6},\"y\":{y:.6}}}"));
+        }
+    }
+    static SPELL_GAME_TIME: Mutex<f64> = Mutex::new(-1.0);
+    static SPELL_TIMERS: OnceLock<
+        Mutex<std::collections::HashMap<(String, String), (Instant, u64)>>,
+    > = OnceLock::new();
+    /// Last chat line applied per button so the same OCR line does not reset
+    /// the timer on every scan; a newer line with a different remaining time
+    /// overrides it.
+    static LAST_CHAT_APPLIED: OnceLock<
+        Mutex<std::collections::HashMap<(String, String), String>>,
+    > = OnceLock::new();
+
+    fn spell_timers(
+    ) -> &'static Mutex<std::collections::HashMap<(String, String), (Instant, u64)>> {
+        SPELL_TIMERS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+    }
+
+    fn last_chat_applied(
+    ) -> &'static Mutex<std::collections::HashMap<(String, String), String>> {
+        LAST_CHAT_APPLIED.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+    }
+
+    /// Apply spell events parsed from chat OCR (newest instance per
+    /// champion+spell already chosen by chat_ocr::parse_spell_lines).
+    fn edit_distance(a: &str, b: &str) -> usize {
+        let a: Vec<char> = a.chars().collect();
+        let b: Vec<char> = b.chars().collect();
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        let mut cur = vec![0usize; b.len() + 1];
+        for i in 1..=a.len() {
+            cur[0] = i;
+            for j in 1..=b.len() {
+                let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+                cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+            }
+            std::mem::swap(&mut prev, &mut cur);
+        }
+        prev[b.len()]
+    }
+
+    /// "mm:ss" chat timestamp -> seconds since game start.
+    fn stamp_secs(stamp: &str) -> Option<f64> {
+        let (m, s) = stamp.split_once(':')?;
+        let m: f64 = m.trim().parse().ok()?;
+        let s: f64 = s.trim().parse().ok()?;
+        Some(m * 60.0 + s)
+    }
+
+    /// Returns (matched_any_row, changed_any_timer). The cooldown always
+    /// counts from the chat timestamp, not from the moment OCR saw the line:
+    /// remaining = cooldown - (game_time - timestamp).
+    fn apply_chat_events(
+        events: &[crate::chat_ocr::ChatSpell],
+        game_time: f64,
+    ) -> (bool, bool) {
+        if events.is_empty() {
+            return (false, false);
+        }
+        let (rows, mode) = spell_rows();
+        if rows.is_empty() {
+            return (false, false);
+        }
+        let mut applied = last_chat_applied().lock().unwrap();
+        let mut changed = false;
+        let mut matched = false;
+        let norm = |s: &str| -> String {
+            s.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(|c| c.to_lowercase())
+                .collect()
+        };
+        for ev in events {
+            let ev_n = norm(&ev.champion);
+            // Pick the best-matching enemy row whose spell matches; OCR may
+            // truncate or heavily garble the name ("Lilli", "lhzco",
+            // "iileamerdlllnzer" for Heimerdinger). Use edit distance for
+            // close matches, otherwise a similarity score that must clearly
+            // beat every other candidate.
+            let mut scored: Vec<(&(String, String, u32), usize, f64)> = Vec::new();
+            for row in rows.iter() {
+                let (champ, spell, _) = row;
+                if !spell.to_lowercase().contains(&ev.spell) {
+                    continue;
+                }
+                let cn = norm(champ);
+                let dist = if cn == ev_n
+                    || (ev_n.len() >= 4 && cn.contains(&ev_n))
+                    || (cn.len() >= 4 && ev_n.contains(&cn))
+                {
+                    0
+                } else {
+                    edit_distance(&cn, &ev_n)
+                };
+                let maxlen = cn.chars().count().max(ev_n.chars().count()).max(1);
+                let score = 1.0 - dist as f64 / maxlen as f64;
+                scored.push((row, dist, score));
+            }
+            scored.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+            let hit = scored.first().and_then(|(row, dist, score)| {
+                let (champ, _, _) = row;
+                let cn = norm(champ);
+                let limit = if ev_n.len() >= 4 && cn.len() >= 4 { 3 } else { 2 };
+                let close = *dist <= limit;
+                let distinct = *score >= 0.42
+                    && scored
+                        .get(1)
+                        .map(|(_, _, second)| *score - *second >= 0.15)
+                        .unwrap_or(true);
+                if close || distinct { Some(*row) } else { None }
+            });
+            let Some((champ, spell, level)) = hit else {
+                continue;
+            };
+            matched = true;
+            // Age the cooldown by the time already elapsed since the chat
+            // timestamp (so "used Flash" at 09:20 = 5 min counted from 09:20).
+            let base = ev
+                .remaining
+                .unwrap_or_else(|| spell_cooldown_secs(spell, &mode, *level));
+            let elapsed = match stamp_secs(&ev.stamp) {
+                Some(t) => (game_time - t).max(0.0),
+                None => 0.0,
+            };
+            let left = base as f64 - elapsed;
+            if left <= 0.5 {
+                continue; // spell is already back up; nothing to count
+            }
+            let cd = (left.ceil() as u64).max(1);
+            let key = (champ.clone(), spell.clone());
+            let token = format!(
+                "{}|{}",
+                ev.stamp,
+                ev.remaining
+                    .map(|r| r.to_string())
+                    .unwrap_or_else(|| "base".to_string())
+            );
+            if applied.get(&key).map(|t| t.as_str()) == Some(token.as_str()) {
+                // Same line seen again: skip unless its timer already ended
+                // (lines without a timestamp can't distinguish a second use).
+                let still_running = spell_timers()
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .map(|(start, cd)| {
+                        Instant::now().saturating_duration_since(*start).as_secs_f64()
+                            < *cd as f64
+                    })
+                    .unwrap_or(false);
+                if still_running {
+                    continue;
+                }
+            }
+            // Never let an older chat line (stale OCR from the log above)
+            // override a newer event already applied for this button.
+            if let (Some(prev), Some(cur)) = (applied.get(&key), stamp_secs(&ev.stamp)) {
+                if let Some((ps, _)) = prev.split_once('|') {
+                    if let Some(pv) = stamp_secs(ps) {
+                        if cur + 0.5 < pv {
+                            continue;
+                        }
+                    }
+                }
+            }
+            applied.insert(key.clone(), token);
+            spell_timers()
+                .lock()
+                .unwrap()
+                .insert(key, (Instant::now(), cd));
+            changed = true;
+        }
+        if changed {
+            *SPELL_SIG.lock().unwrap() = String::new();
+        }
+        (matched, changed)
+    }
+
+    /// Base cooldowns from Data Dragon 16.24 (Summoner's Rift values).
+    /// "Unleashed Teleport" scales with champion level (330 s at level 1
+    /// down to 240 s at level 18, per patch 26.19).
+    fn spell_cooldown_secs(spell: &str, game_mode: &str, level: u32) -> u64 {
+        let n = spell.to_ascii_lowercase();
+        let mode = game_mode.to_ascii_lowercase();
+        if n.contains("smite") {
+            return 15;
+        }
+        if n.contains("flash") {
+            if mode.contains("cherry") {
+                return 1; // Arena Flash has a ~0.25 s cooldown
+            }
+            return 300;
+        }
+        if n.contains("teleport") {
+            if n.contains("unleashed") {
+                let lv = level.clamp(1, 18) as f64;
+                return (330.0 - (lv - 1.0) * (90.0 / 17.0)).round() as u64;
+            }
+            return 300;
+        }
+        if n.contains("ignite") || n.contains("barrier") || n.contains("surge") {
+            return 180;
+        }
+        if n.contains("heal")
+            || n.contains("exhaust")
+            || n.contains("ghost")
+            || n.contains("cleanse")
+            || n.contains("clarity")
+        {
+            return 240;
+        }
+        if n.contains("mark") || n.contains("snowball") {
+            return 80;
+        }
+        if n.contains("flee") {
+            return 45;
+        }
+        if n.contains("poro recall") {
+            return 10;
+        }
+        if n.contains("poro toss") {
+            return 20;
+        }
+        240
+    }
+
+    /// Enemy (champion, spell, level) rows for the current game, capped at one
+    /// button per enemy summoner spell.
+    fn spell_rows() -> (Vec<(String, String, u32)>, String) {
+        let stats = shared().lock().unwrap().stats.clone();
+        match stats {
+            Some(s) => (
+                s.enemy_spells.iter().take(SPELL_MAX_ROWS).cloned().collect(),
+                s.game_mode,
+            ),
+            None => (Vec::new(), String::new()),
+        }
+    }
+
+    /// Per-row state: (champion, spell, level, remaining seconds if running).
+    fn spell_row_state(
+        rows: &[(String, String, u32)],
+    ) -> Vec<(String, String, u32, Option<u64>)> {
+        let now = Instant::now();
+        let timers = spell_timers().lock().unwrap();
+        rows.iter()
+            .map(|(champ, spell, level)| {
+                let left = timers
+                    .get(&(champ.clone(), spell.clone()))
+                    .map(|(start, cd)| {
+                        *cd as f64 - now.saturating_duration_since(*start).as_secs_f64()
+                    })
+                    .filter(|v| *v > 0.0);
+                (
+                    champ.clone(),
+                    spell.clone(),
+                    *level,
+                    left.map(|v| v.ceil() as u64),
+                )
+            })
+            .collect()
+    }
+
+    /// Draw an RGBA icon flattened over the button colour (fully opaque) with
+    /// SetDIBitsToDevice, so no layered window or alpha channel is involved.
+    fn draw_icon(
+        hdc: windows_sys::Win32::Graphics::Gdi::HDC,
+        img: &[u8],
+        x: i32,
+        y: i32,
+        size: i32,
+        bg: (u32, u32, u32),
+    ) {
+        if size <= 0 {
+            return;
+        }
+        unsafe {
+            let n = icons::ICON_SIZE;
+            let s = size as usize;
+            let mut buf = vec![0u8; s * s * 4];
+            for py in 0..s {
+                let sy = (py * n / s).min(n - 1);
+                for px in 0..s {
+                    let sx = (px * n / s).min(n - 1);
+                    let si = (sy * n + sx) * 4;
+                    let a = img[si + 3] as u32;
+                    let inv = 255 - a;
+                    let r = (img[si] as u32 * a / 255 + bg.0 * inv / 255) as u8;
+                    let g = (img[si + 1] as u32 * a / 255 + bg.1 * inv / 255) as u8;
+                    let b = (img[si + 2] as u32 * a / 255 + bg.2 * inv / 255) as u8;
+                    let di = (py * s + px) * 4;
+                    buf[di] = b;
+                    buf[di + 1] = g;
+                    buf[di + 2] = r;
+                    buf[di + 3] = 0;
+                }
+            }
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size,
+                biHeight: -size,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: 0,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            };
+            SetDIBitsToDevice(
+                hdc,
+                x,
+                y,
+                size as u32,
+                size as u32,
+                0,
+                0,
+                0,
+                size as u32,
+                buf.as_ptr() as *const _,
+                &bmi,
+                DIB_RGB_COLORS as u32,
+            );
+        }
+    }
+
+    fn spell_paint(hwnd: HWND) {
+        unsafe {
+        let (rows, _mode) = spell_rows();
+        let states = spell_row_state(&rows);
+        let cfg = config().lock().unwrap().clone();
+        let sc = *SPELL_SCALE.lock().unwrap();
+        let ww = (SPELL_W as f32 * sc).round() as i32;
+        let row_h = (SPELL_ROW_H as f32 * sc).round().max(12.0) as i32;
+        let pad_y = (SPELL_PAD_Y as f32 * sc).round() as i32;
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if hdc.is_null() {
+            return;
+        }
+        let mut cr: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut cr);
+        let bg = CreateSolidBrush(colorref(cfg.bg));
+        FillRect(hdc, &cr, bg);
+        DeleteObject(bg);
+        SetBkMode(hdc, TRANSPARENT as i32);
+        let fam = wide(&cfg.font_family);
+        let font: HFONT = CreateFontW(
+            -(15.0 * sc).round() as i32,
+            0,
+            0,
+            0,
+            600,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            fam.as_ptr(),
+        );
+        let cd_font: HFONT = CreateFontW(
+            -(22.0 * sc).round() as i32,
+            0,
+            0,
+            0,
+            700,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            fam.as_ptr(),
+        );
+        let icon_sz = (SPELL_ICON * sc).round() as i32;
+        let icon_x1 = (6.0 * sc) as i32;
+        let icon_x2 = (58.0 * sc) as i32;
+        let text_left = (108.0 * sc) as i32;
+        let old_font = SelectObject(hdc, font as _);
+        for (i, (champ, spell, _level, rem)) in states.iter().enumerate() {
+            let top = pad_y + i as i32 * row_h;
+            let mut btn = RECT {
+                left: 2,
+                top: top + 1,
+                right: ww - 2,
+                bottom: top + row_h - 1,
+            };
+            // Opaque, solid-colour buttons: slate when idle, amber while counting.
+            let col: (u32, u32, u32) = if rem.is_some() {
+                (196, 120, 32)
+            } else {
+                (44, 62, 88)
+            };
+            let br = CreateSolidBrush(col.0 | (col.1 << 8) | (col.2 << 16));
+            FillRect(hdc, &btn, br);
+            DeleteObject(br);
+            let icon_y = top + 1 + ((row_h - 2 - icon_sz) / 2).max(0);
+            let champ_img = icons::champ_icon(champ);
+            let spell_img = icons::spell_icon(spell);
+            if let Some(img) = &champ_img {
+                draw_icon(hdc, img, icon_x1, icon_y, icon_sz, col);
+            }
+            if let Some(img) = &spell_img {
+                draw_icon(hdc, img, icon_x2, icon_y, icon_sz, col);
+            }
+            // Icons carry the identity; text is only the countdown (or a plain
+            // spell-name fallback until the icons have downloaded).
+            let mut trc = RECT {
+                left: text_left,
+                top: top + 1,
+                right: ww - (6.0 * sc) as i32,
+                bottom: top + row_h - 1,
+            };
+            if let Some(s) = rem {
+                SetTextColor(hdc, colorref(cfg.spell_fg));
+                SelectObject(hdc, cd_font as _);
+                let text = format!("{}:{:02}", s / 60, s % 60);
+                let w = wide(&text);
+                DrawTextW(
+                    hdc,
+                    w.as_ptr(),
+                    (w.len() - 1) as i32,
+                    &mut trc,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+                SelectObject(hdc, font as _);
+            } else if spell_img.is_none() {
+                SetTextColor(hdc, colorref(cfg.spell_fg));
+                let w = wide(spell);
+                DrawTextW(
+                    hdc,
+                    w.as_ptr(),
+                    (w.len() - 1) as i32,
+                    &mut trc,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+            }
+        }
+        SelectObject(hdc, old_font);
+        DeleteObject(font);
+        DeleteObject(cd_font);
+        EndPaint(hwnd, &ps);
+        }
+    }
+
+    /// Repaint only when a countdown, the row set or the loaded icons change.
+    fn spell_refresh(hwnd: HWND) {
+        if !SPELL_SHOWN.load(Ordering::Relaxed) {
+            return;
+        }
+        let (rows, _mode) = spell_rows();
+        let states = spell_row_state(&rows);
+        let cfg = config().lock().unwrap().clone();
+        let icons_bits: String = states
+            .iter()
+            .map(|(c, s, _, _)| {
+                format!(
+                    "{}{}",
+                    if icons::champ_icon(c).is_some() { '1' } else { '0' },
+                    if icons::spell_icon(s).is_some() { '1' } else { '0' }
+                )
+            })
+            .collect();
+        let sig = format!(
+            "{:?}|{}|{},{},{}",
+            states, icons_bits, cfg.bg[0], cfg.bg[1], cfg.bg[2]
+        );
+        let mut s = SPELL_SIG.lock().unwrap();
+        if *s != sig {
+            *s = sig;
+            drop(s);
+            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+        }
+    }
+
+    /// Row index under a client y coordinate, if any.
+    fn spell_row_at(y: i32, rows_len: usize) -> Option<usize> {
+        let sc = *SPELL_SCALE.lock().unwrap();
+        let row_h = (SPELL_ROW_H as f32 * sc).round().max(12.0) as i32;
+        let pad_y = (SPELL_PAD_Y as f32 * sc).round() as i32;
+        if y < pad_y || row_h <= 0 {
+            return None;
+        }
+        let idx = ((y - pad_y) / row_h) as usize;
+        if idx < rows_len { Some(idx) } else { None }
+    }
+
+    fn start_spell_timer(idx: usize) {
+        let (rows, mode) = spell_rows();
+        if let Some((champ, spell, level)) = rows.get(idx).cloned() {
+            let cd = spell_cooldown_secs(&spell, &mode, level);
+            spell_timers()
+                .lock()
+                .unwrap()
+                .insert((champ, spell), (Instant::now(), cd));
+            *SPELL_SIG.lock().unwrap() = String::new();
+        }
+    }
+
+    fn cancel_spell_timer(idx: usize) {
+        let (rows, _mode) = spell_rows();
+        if let Some((champ, spell, _level)) = rows.get(idx).cloned() {
+            let key = (champ, spell);
+            spell_timers().lock().unwrap().remove(&key);
+            last_chat_applied().lock().unwrap().remove(&key);
+            *SPELL_SIG.lock().unwrap() = String::new();
+        }
+    }
+
+    /// Seed the drag fractions from the current window position, and mark the
+    /// cursor start so deltas can be accumulated.
+    unsafe fn begin_move_drag(hwnd: HWND, pt: POINT) {
+        let mut rc: RECT = std::mem::zeroed();
+        GetWindowRect(hwnd, &mut rc);
+        let mut pos = SPELL_POS.lock().unwrap();
+        if pos.is_none() {
+            if let Some((cx, cy, cw, ch)) = pixels::league_client_rect() {
+                if cw > 0 && ch > 0 {
+                    *pos = Some((
+                        ((rc.left - cx) as f64 / cw as f64).clamp(0.0, 1.0),
+                        ((rc.top - cy) as f64 / ch as f64).clamp(0.0, 1.0),
+                    ));
+                }
+            }
+        }
+        drop(pos);
+        *SPELL_DRAG_LAST.lock().unwrap() = (pt.x, pt.y);
+        *SPELL_DRAG_MODE.lock().unwrap() = 1;
+    }
+
+    unsafe fn begin_resize_drag(hwnd: HWND, pt_y: i32) {
+        let mut rc: RECT = std::mem::zeroed();
+        GetWindowRect(hwnd, &mut rc);
+        let cur_user = SPELL_DRAG_SCALE
+            .lock()
+            .unwrap()
+            .unwrap_or(config().lock().unwrap().spell_scale);
+        *SPELL_DRAG_RESIZE.lock().unwrap() = (pt_y, cur_user, rc.bottom - rc.top);
+        *SPELL_DRAG_MODE.lock().unwrap() = 2;
+    }
+
+    unsafe fn end_drag(hwnd: HWND) {
+        let mode = *SPELL_DRAG_MODE.lock().unwrap();
+        *SPELL_DRAG_MODE.lock().unwrap() = 0;
+        let _ = hwnd;
+        ReleaseCapture();
+        if mode == 1 {
+            save_spell_pos();
+        } else if mode == 2 {
+            let ns = SPELL_DRAG_SCALE.lock().unwrap().take();
+            if let Some(ns) = ns {
+                let mut cfg = config().lock().unwrap().clone();
+                cfg.spell_scale = ns.clamp(0.5, 2.0);
+                *config().lock().unwrap() = cfg.clone();
+                save_config(&cfg);
+            }
+        }
+    }
+
+    unsafe extern "system" fn spell_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            match msg {
+                WM_MOUSEACTIVATE => 3, // MA_NOACTIVATE: never steal focus from the game
+                WM_TIMER => {
+                    spell_refresh(hwnd);
+                    0
+                }
+                WM_PAINT => {
+                    spell_paint(hwnd);
+                    0
+                }
+                // Left button: press records the row; a click (no movement)
+                // starts the timer on release, while moving more than a few
+                // pixels turns the gesture into a drag (move, or resize when
+                // started in the bottom-right corner handle).
+                WM_LBUTTONDOWN => {
+                    let mut pt = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut pt);
+                    let mut rc: RECT = std::mem::zeroed();
+                    GetWindowRect(hwnd, &mut rc);
+                    let sc = *SPELL_SCALE.lock().unwrap();
+                    let handle = (24.0 * sc) as i32;
+                    let corner = pt.x >= rc.right - handle && pt.y >= rc.bottom - handle;
+                    if corner {
+                        begin_resize_drag(hwnd, pt.y);
+                        *SPELL_PENDING_ROW.lock().unwrap() = None;
+                    } else {
+                        let y = ((lparam >> 16) & 0xffff) as i32;
+                        let rows_len = spell_rows().0.len();
+                        *SPELL_PENDING_ROW.lock().unwrap() = spell_row_at(y, rows_len);
+                        *SPELL_LSTART.lock().unwrap() = (pt.x, pt.y);
+                        *SPELL_DRAG_LAST.lock().unwrap() = (pt.x, pt.y);
+                        *SPELL_DRAG_MODE.lock().unwrap() = 0;
+                    }
+                    SPELL_LDOWN.store(true, Ordering::Relaxed);
+                    SPELL_SUPPRESS_UP.store(false, Ordering::Relaxed);
+                    SetCapture(hwnd);
+                    0
+                }
+                // Double-click a button: turn its timer off (back to idle).
+                WM_LBUTTONDBLCLK => {
+                    let y = ((lparam >> 16) & 0xffff) as i32;
+                    let rows_len = spell_rows().0.len();
+                    if let Some(idx) = spell_row_at(y, rows_len) {
+                        cancel_spell_timer(idx);
+                        *SPELL_SIG.lock().unwrap() = String::new();
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    SPELL_SUPPRESS_UP.store(true, Ordering::Relaxed);
+                    0
+                }
+                WM_LBUTTONUP => {
+                    SPELL_LDOWN.store(false, Ordering::Relaxed);
+                    let mode = *SPELL_DRAG_MODE.lock().unwrap();
+                    if mode != 0 {
+                        end_drag(hwnd);
+                    } else {
+                        ReleaseCapture();
+                        let pending = SPELL_PENDING_ROW.lock().unwrap().take();
+                        if SPELL_SUPPRESS_UP.swap(false, Ordering::Relaxed) {
+                            // second click of a double-click: already cancelled
+                        } else if let Some(idx) = pending {
+                            start_spell_timer(idx);
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                    }
+                    SPELL_SUPPRESS_UP.store(false, Ordering::Relaxed);
+                    0
+                }
+                // Right-drag also moves/resizes (same modes, no click action).
+                WM_RBUTTONDOWN => {
+                    let mut pt = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut pt);
+                    let mut rc: RECT = std::mem::zeroed();
+                    GetWindowRect(hwnd, &mut rc);
+                    let sc = *SPELL_SCALE.lock().unwrap();
+                    let handle = (24.0 * sc) as i32;
+                    let corner = pt.x >= rc.right - handle && pt.y >= rc.bottom - handle;
+                    if corner {
+                        begin_resize_drag(hwnd, pt.y);
+                    } else {
+                        begin_move_drag(hwnd, pt);
+                    }
+                    SetCapture(hwnd);
+                    0
+                }
+                WM_RBUTTONUP => {
+                    if *SPELL_DRAG_MODE.lock().unwrap() != 0 {
+                        end_drag(hwnd);
+                    }
+                    0
+                }
+                WM_MOUSEMOVE => {
+                    let mode = *SPELL_DRAG_MODE.lock().unwrap();
+                    if mode == 0 && !SPELL_LDOWN.load(Ordering::Relaxed) {
+                        return DefWindowProcW(hwnd, msg, wparam, lparam);
+                    }
+                    let mut pt = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut pt);
+                    if mode == 0 {
+                        // Left button held but not yet past the drag threshold.
+                        let (sx, sy) = *SPELL_LSTART.lock().unwrap();
+                        if (pt.x - sx).abs() > 6 || (pt.y - sy).abs() > 6 {
+                            *SPELL_PENDING_ROW.lock().unwrap() = None;
+                            begin_move_drag(hwnd, pt);
+                        }
+                    }
+                    let mode = *SPELL_DRAG_MODE.lock().unwrap();
+                    if mode == 1 {
+                        let (lx, ly) = {
+                            let mut last = SPELL_DRAG_LAST.lock().unwrap();
+                            let old = *last;
+                            *last = (pt.x, pt.y);
+                            old
+                        };
+                        if let Some((cx, cy, cw, ch)) = pixels::league_client_rect() {
+                            if cw > 0 && ch > 0 {
+                                let mut pos = SPELL_POS.lock().unwrap();
+                                if let Some((fx, fy)) = *pos {
+                                    let nx =
+                                        (fx + (pt.x - lx) as f64 / cw as f64).clamp(0.0, 1.0);
+                                    let ny =
+                                        (fy + (pt.y - ly) as f64 / ch as f64).clamp(0.0, 1.0);
+                                    *pos = Some((nx, ny));
+                                }
+                            }
+                        }
+                        0
+                    } else if mode == 2 {
+                        let (sy, start_user, start_ht) = *SPELL_DRAG_RESIZE.lock().unwrap();
+                        let dy = pt.y - sy;
+                        let ratio = (start_ht + dy) as f32 / start_ht.max(1) as f32;
+                        let ns = (start_user * ratio).clamp(0.5, 2.0);
+                        *SPELL_DRAG_SCALE.lock().unwrap() = Some(ns);
+                        0
+                    } else {
+                        DefWindowProcW(hwnd, msg, wparam, lparam)
+                    }
+                }
+                WM_DESTROY => 0,
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+    }
+
+    /// Show/hide/position the spell button window from the panel timer tick.
+    fn sync_spell_window(active: bool) {
+        unsafe {
+        let h = SPELL_HWND.load(Ordering::SeqCst) as HWND;
+        if h.is_null() {
+            return;
+        }
+        let cfg_now = config().lock().unwrap().clone();
+        let cfg_on = cfg_now.spell_timers;
+        let (rows, _mode) = spell_rows();
+        let on = active && cfg_on && !rows.is_empty();
+        if !on {
+            if SPELL_SHOWN.swap(false, Ordering::Relaxed) {
+                ShowWindow(h, SW_HIDE);
+                *SPELL_SIG.lock().unwrap() = String::new();
+            }
+            return;
+        }
+        // New game (clock moved backwards): drop all running timers.
+        if let Some(s) = shared().lock().unwrap().stats.clone() {
+            let mut last = SPELL_GAME_TIME.lock().unwrap();
+            if *last >= 0.0 && s.game_time + 5.0 < *last {
+                spell_timers().lock().unwrap().clear();
+                last_chat_applied().lock().unwrap().clear();
+            }
+            *last = s.game_time;
+        }
+        let n = rows.len() as i32;
+        let user_scale = SPELL_DRAG_SCALE
+            .lock()
+            .unwrap()
+            .unwrap_or(cfg_now.spell_scale)
+            .clamp(0.5, 2.0);
+        let sc = dpi_scale(h) * user_scale;
+        *SPELL_SCALE.lock().unwrap() = sc;
+        let w = (SPELL_W as f32 * sc).round() as i32;
+        let row_h = (SPELL_ROW_H as f32 * sc).round().max(12.0) as i32;
+        let pad_y = (SPELL_PAD_Y as f32 * sc).round() as i32;
+        let ht = pad_y * 2 + n * row_h;
+        // Default: left edge of the game window, vertically centred. After a
+        // drag: the stored fractions of the game client area.
+        let (x, y) = match pixels::league_client_rect() {
+            Some((cx, cy, cw, ch)) => match *SPELL_POS.lock().unwrap() {
+                Some((fx, fy)) if cw > 0 && ch > 0 => (
+                    cx + (fx * cw as f64).round() as i32,
+                    cy + (fy * ch as f64).round() as i32,
+                ),
+                _ => (cx + (8.0 * sc) as i32, cy + ((ch - ht) / 2).max(0)),
+            },
+            None => ((8.0 * sc) as i32, 240),
+        };
+        // Mirror the panel opacity slider before showing: constant-alpha
+        // layered window, so clicks still land on the buttons and no
+        // per-pixel alpha is involved.
+        {
+            let op = cfg_now.spell_opacity;
+            let mut last_op = SPELL_OPACITY.lock().unwrap();
+            if *last_op != op {
+                *last_op = op;
+                SetLayeredWindowAttributes(h, 0, op, LWA_ALPHA);
+            }
+        }
+        let mut rc: RECT = std::mem::zeroed();
+        GetWindowRect(h, &mut rc);
+        let moved = rc.left != x
+            || rc.top != y
+            || rc.right - rc.left != w
+            || rc.bottom - rc.top != ht;
+        if moved || !SPELL_SHOWN.load(Ordering::Relaxed) {
+            SetWindowPos(
+                h,
+                HWND_TOPMOST,
+                x,
+                y,
+                w,
+                ht,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            SPELL_SHOWN.store(true, Ordering::Relaxed);
+            *SPELL_SIG.lock().unwrap() = String::new();
+        }
+        }
+    }
+
     pub fn run(demo: bool) {
         {
             let mut guard = shared().lock().unwrap();
@@ -1392,6 +2317,9 @@ mod overlay {
                 data::init_item_costs(&client);
                 let mut tick: u32 = 0;
                 let mut tracker = minimap::Tracker::new();
+                let mut last_ocr = Instant::now() - Duration::from_secs(10);
+                let mut last_ocr_sig: u64 = 0;
+                let mut ocr_retries: u32 = 0;
                 loop {
                     if tick % 50 == 0 {
                         enforce_borderless();
@@ -1403,6 +2331,185 @@ mod overlay {
                     });
                     match result {
                         Ok(stats) => {
+                            // Download/cache Data Dragon icons for the spell
+                            // buttons when the enemy roster changes.
+                            icons::ensure(&client, &stats.enemy_spells);
+                            // Chat OCR every ~2 s: read the bottom-left chat
+                            // log and auto-start timers from spell lines.
+                            let chat_ocr_on = config().lock().unwrap().chat_ocr;
+                            if chat_ocr_on && last_ocr.elapsed() >= Duration::from_millis(1900) {
+                                last_ocr = Instant::now();
+                                if let Some((cx, cy, cw, ch)) = pixels::league_client_rect() {
+                                    // Chat column only (skip HUD numbers to
+                                    // the right and the strip above).
+                                    // Wide chat area: whole chat column and the
+                                    // full height chat lines can occupy.
+                                    let rx = cx;
+                                    let ry = cy + (0.56 * ch as f64) as i32;
+                                    let rw = (0.36 * cw as f64) as i32;
+                                    let rh = (0.41 * ch as f64) as i32;
+                                    if rw > 40 && rh > 40 {
+                                        if let Some(crop) = pixels::grab_region(rx, ry, rw, rh) {
+                                            // Only run OCR when the chat band
+                                            // actually changed (cheap sampled
+                                            // hash): zero OCR cost while chat
+                                            // is static, so no in-game hitching.
+                                            let sig = {
+                                                let mut h: u64 = 1469598103934665603;
+                                                let b = &crop.bgra;
+                                                let mut i = 0usize;
+                                                while i < b.len() {
+                                                    h ^= b[i] as u64;
+                                                    h = h.wrapping_mul(1099511628211);
+                                                    i += 16;
+                                                }
+                                                h
+                                            };
+                                            // After a change, retry twice even if
+                                            // the band looks static again: a new
+                                            // chat line may still be fading in on
+                                            // the first read.
+                                            let changed_band = sig != last_ocr_sig;
+                                            if changed_band {
+                                                last_ocr_sig = sig;
+                                                ocr_retries = 2;
+                                            } else if ocr_retries > 0 {
+                                                ocr_retries -= 1;
+                                            }
+                                            if changed_band || ocr_retries > 0 {
+                                                let cw_i = crop.width as i32;
+                                                let ch_i = crop.height as i32;
+                                                let lines =
+                                                    chat_ocr::ocr_bgra(cw_i, ch_i, &crop.bgra);
+                                                let events =
+                                                    chat_ocr::parse_spell_lines(&lines);
+                                                let (matched, changed) =
+                                                    apply_chat_events(&events, stats.game_time);
+                                                if changed {
+                                                    log_line(&format!(
+                                                        "chat spell events: {events:?}"
+                                                    ));
+                                                }
+                                                // Spell word seen but no roster
+                                                // row matched (dim or garbled
+                                                // champion name): retry with
+                                                // the autocontrast pass.
+                                                if !matched
+                                                    && lines
+                                                        .iter()
+                                                        .any(|l| chat_ocr::mentions_spell(l))
+                                                {
+                                                    let lines2 = chat_ocr::ocr_bgra_mode(
+                                                        cw_i,
+                                                        ch_i,
+                                                        &crop.bgra,
+                                                        1,
+                                                    );
+                                                    let events2 =
+                                                        chat_ocr::parse_spell_lines(&lines2);
+                                                    let (m2, changed2) = apply_chat_events(
+                                                        &events2,
+                                                        stats.game_time,
+                                                    );
+                                                    if changed2 {
+                                                        log_line(&format!(
+                                                            "chat spell events (pass2): {events2:?}"
+                                                        ));
+                                                    }
+                                                    // Still nothing: try the
+                                                    // near-white mask pass for
+                                                    // bright-background frames.
+                                                    if !m2
+                                                        && lines2
+                                                            .iter()
+                                                            .chain(lines.iter())
+                                                            .any(|l| {
+                                                                chat_ocr::mentions_spell(l)
+                                                            })
+                                                    {
+                                                        let lines3 =
+                                                            chat_ocr::ocr_bgra_mode(
+                                                                cw_i,
+                                                                ch_i,
+                                                                &crop.bgra,
+                                                                2,
+                                                            );
+                                                        let events3 = chat_ocr::parse_spell_lines(
+                                                            &lines3,
+                                                        );
+                                                        let (_m3, changed3) =
+                                                            apply_chat_events(
+                                                                &events3,
+                                                                stats.game_time,
+                                                            );
+                                                        if changed3 {
+                                                            log_line(&format!(
+                                                                "chat spell events (pass3): {events3:?}"
+                                                            ));
+                                                        } else if !_m3 {
+                                                            // Final fallback: raw frame, no mask.
+                                                            let lines4 =
+                                                                chat_ocr::ocr_bgra_mode(
+                                                                    cw_i,
+                                                                    ch_i,
+                                                                    &crop.bgra,
+                                                                    3,
+                                                                );
+                                                            let events4 =
+                                                                chat_ocr::parse_spell_lines(
+                                                                    &lines4,
+                                                                );
+                                                            let (_m4, changed4) =
+                                                                apply_chat_events(
+                                                                    &events4,
+                                                                    stats.game_time,
+                                                                );
+                                                            if changed4 {
+                                                                log_line(&format!(
+                                                                    "chat spell events (raw): {events4:?}"
+                                                                ));
+                                                            } else if changed_band {
+                                                                let mut seen: Vec<String> =
+                                                                    Vec::new();
+                                                                for l in lines
+                                                                    .iter()
+                                                                    .chain(lines2.iter())
+                                                                    .chain(lines3.iter())
+                                                                    .chain(lines4.iter())
+                                                                {
+                                                                    if chat_ocr
+                                                                        ::mentions_spell(l)
+                                                                    {
+                                                                        seen.push(l.clone());
+                                                                    }
+                                                                }
+                                                                log_line(&format!(
+                                                                    "chat spell OCR unmatched: {seen:?}"
+                                                                ));
+                                                            }
+                                                        } else if changed_band {
+                                                            let mut seen: Vec<String> =
+                                                                Vec::new();
+                                                            for l in lines
+                                                                .iter()
+                                                                .chain(lines2.iter())
+                                                                .chain(lines3.iter())
+                                                            {
+                                                                if chat_ocr::mentions_spell(l) {
+                                                                    seen.push(l.clone());
+                                                                }
+                                                            }
+                                                            log_line(&format!(
+                                                                "chat spell OCR unmatched: {seen:?}"
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             // Minimap matching is the heavy part: run it ~2x/s
                             // instead of 5x/s to keep CPU tiny.
                             let ghosts_on = std::env::var_os("LLH_NO_MINIMAP").is_none()
@@ -1464,6 +2571,7 @@ mod overlay {
 
             let title = wide("lightlolhelper");
             load_pos();
+            load_spell_pos();
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class_name.as_ptr(),
@@ -1553,6 +2661,43 @@ mod overlay {
             }
             *GHOST_SLOTS.lock().unwrap() = slots;
             let _ = ghost_hwnd;
+            }
+
+            // Opaque summoner spell cooldown buttons (clickable, no activation).
+            {
+                let sp_class = wide("LightLolHelperSpellTimers");
+                let sw = WNDCLASSW {
+                    style: 0x0008, // CS_DBLCLKS: needed for WM_LBUTTONDBLCLK
+                    lpfnWndProc: Some(spell_proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinstance,
+                    hIcon: std::ptr::null_mut(),
+                    hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+                    hbrBackground: std::ptr::null_mut(),
+                    lpszMenuName: std::ptr::null(),
+                    lpszClassName: sp_class.as_ptr(),
+                };
+                RegisterClassW(&sw);
+                let sp_title = wide("lightlolhelper-spells");
+                let sp_hwnd = CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    sp_class.as_ptr(),
+                    sp_title.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    SPELL_W,
+                    SPELL_PAD_Y * 2 + SPELL_ROW_H * 5,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    hinstance,
+                    std::ptr::null(),
+                );
+                if !sp_hwnd.is_null() {
+                    SPELL_HWND.store(sp_hwnd as isize, Ordering::SeqCst);
+                    SetTimer(sp_hwnd, 2, 250, None);
+                }
             }
 
             // Permanent taskbar button: tiny visible owner window titled
@@ -1864,6 +3009,15 @@ fn main() {
         windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
             windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         );
+        // Same explicit AppUserModelID as the settings window (settings.ps1):
+        // Windows then groups the overlay's taskbar button and the settings
+        // window under one app entry.
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+        }
+        let app_id: Vec<u16> = "LightLoLHelper\0".encode_utf16().collect();
+        let _ = SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr());
     }
     let args: Vec<String> = std::env::args().collect();
     let demo = args.iter().any(|a| a == "--demo");
@@ -1931,6 +3085,34 @@ fn main() {
                 .spawn();
         } else {
             log_line("settings.ps1 not found");
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--ocr-test") {
+        // --ocr-test <png> : run the chat OCR + spell-line parser on an image.
+        let i = args.iter().position(|a| a == "--ocr-test").unwrap();
+        let file = args[i + 1].clone();
+        match image::open(&file) {
+            Ok(img) => {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let mut bgra = rgba.into_raw();
+                for px in bgra.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                }
+                let lines = chat_ocr::ocr_bgra(w as i32, h as i32, &bgra);
+                for l in &lines {
+                    println!("{l}");
+                }
+                println!("events: {:?}", chat_ocr::parse_spell_lines(&lines));
+                let lines2 = chat_ocr::ocr_bgra_mode(w as i32, h as i32, &bgra, 1);
+                println!("--- pass2 (autocontrast) ---");
+                for l in &lines2 {
+                    println!("{l}");
+                }
+                println!("events2: {:?}", chat_ocr::parse_spell_lines(&lines2));
+            }
+            Err(e) => println!("open failed: {e}"),
         }
         return;
     }
