@@ -4,7 +4,7 @@
 param([switch]$SkipBuild)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$ver = '1.0.0'
+$ver = '1.0.1'
 if (-not $SkipBuild) {
   Push-Location $root
   cargo build --release
