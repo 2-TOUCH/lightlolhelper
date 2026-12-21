@@ -319,12 +319,17 @@ fn parse_chat_segment(seg: &str, stamp: &str, fallback_name: &str) -> Option<Cha
     }
     let remaining = remaining_after_spell(seg, spell);
     let seg_l = letters_only(seg);
-    if remaining.is_none()
-        && !seg_l.contains("used")
-        && !seg_l.contains("usd")
-        && !seg_l.contains("waitfor")
-    {
-        return None;
+    let has_phrase = remaining.is_some()
+        || seg_l.contains("used")
+        || seg_l.contains("usd")
+        || seg_l.contains("waitfor");
+    if !has_phrase {
+        // Colour-mask OCR often keeps only "<Champion> <Spell>" from a ping.
+        // Accept that short form when a real champion name precedes the spell.
+        let words = seg.split_whitespace().count();
+        if words > 4 || champ.chars().filter(|c| c.is_alphabetic()).count() < 3 {
+            return None;
+        }
     }
     Some(ChatSpell {
         champion: champ,
@@ -554,6 +559,34 @@ mod winrt_ocr {
                 out[i * 4 + 3] = 255;
             }
             return (width, height, out);
+        }
+        if mode == 4 {
+            // Warm-colour mask: spell pings render the champion name in red
+            // and the spell in orange (warm pixels: red well above blue).
+            // Backgrounds are usually cool/blue, so this isolates the coloured
+            // ping text that the luminance/white masks miss entirely.
+            let mut out = vec![255u8; nw * nh * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    let b = bgra[i] as i32;
+                    let g = bgra[i + 1] as i32;
+                    let r = bgra[i + 2] as i32;
+                    let warm = r > b + 15 && r > 70;
+                    if warm {
+                        for dy in 0..UP {
+                            for dx in 0..UP {
+                                let di = ((y * UP + dy) * nw + (x * UP + dx)) * 4;
+                                out[di] = 0;
+                                out[di + 1] = 0;
+                                out[di + 2] = 0;
+                                out[di + 3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+            return (nw as i32, nh as i32, out);
         }
         let mut img = vec![255u8; nw * nh * 4];
         if mode != 1 {

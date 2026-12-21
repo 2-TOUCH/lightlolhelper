@@ -2320,6 +2320,7 @@ mod overlay {
                 let mut last_ocr = Instant::now() - Duration::from_secs(10);
                 let mut last_ocr_sig: u64 = 0;
                 let mut ocr_retries: u32 = 0;
+                let mut last_ocr_dbg = Instant::now() - Duration::from_secs(60);
                 loop {
                     if tick % 50 == 0 {
                         enforce_borderless();
@@ -2342,12 +2343,13 @@ mod overlay {
                                 if let Some((cx, cy, cw, ch)) = pixels::league_client_rect() {
                                     // Chat column only (skip HUD numbers to
                                     // the right and the strip above).
-                                    // Wide chat area: whole chat column and the
-                                    // full height chat lines can occupy.
+                                    // Chat column only (exclude HUD/overworld to
+                                    // the right), but the full height chat lines
+                                    // can occupy.
                                     let rx = cx;
-                                    let ry = cy + (0.56 * ch as f64) as i32;
-                                    let rw = (0.36 * cw as f64) as i32;
-                                    let rh = (0.41 * ch as f64) as i32;
+                                    let ry = cy + (0.62 * ch as f64) as i32;
+                                    let rw = (0.21 * cw as f64) as i32;
+                                    let rh = (0.35 * ch as f64) as i32;
                                     if rw > 40 && rh > 40 {
                                         if let Some(crop) = pixels::grab_region(rx, ry, rw, rh) {
                                             // Only run OCR when the chat band
@@ -2381,6 +2383,20 @@ mod overlay {
                                                 let ch_i = crop.height as i32;
                                                 let lines =
                                                     chat_ocr::ocr_bgra(cw_i, ch_i, &crop.bgra);
+                                                // Low-rate diagnostic: what OCR saw.
+                                                if last_ocr_dbg.elapsed()
+                                                    >= Duration::from_secs(8)
+                                                {
+                                                    last_ocr_dbg = Instant::now();
+                                                    let sample: Vec<String> = lines
+                                                        .iter()
+                                                        .take(8)
+                                                        .map(|l| l.chars().take(40).collect())
+                                                        .collect();
+                                                    log_line(&format!(
+                                                        "chat OCR scan: {sample:?}"
+                                                    ));
+                                                }
                                                 let events =
                                                     chat_ocr::parse_spell_lines(&lines);
                                                 let (matched, changed) =
@@ -2468,6 +2484,57 @@ mod overlay {
                                                                 log_line(&format!(
                                                                     "chat spell events (raw): {events4:?}"
                                                                 ));
+                                                            }
+                                                            // Warm-colour mask: red
+                                                            // champion names + orange
+                                                            // spell names on chat pings.
+                                                            let mut lines5: Vec<String> =
+                                                                Vec::new();
+                                                            if !_m4 {
+                                                                lines5 =
+                                                                    chat_ocr::ocr_bgra_mode(
+                                                                        cw_i,
+                                                                        ch_i,
+                                                                        &crop.bgra,
+                                                                        4,
+                                                                    );
+                                                                let events5 =
+                                                                    chat_ocr::parse_spell_lines(
+                                                                        &lines5,
+                                                                    );
+                                                                let (_m5, changed5) =
+                                                                    apply_chat_events(
+                                                                        &events5,
+                                                                        stats.game_time,
+                                                                    );
+                                                                if changed5 {
+                                                                    log_line(&format!(
+                                                                        "chat spell events (warm): {events5:?}"
+                                                                    ));
+                                                                } else if changed_band {
+                                                                    let mut seen: Vec<String> =
+                                                                        Vec::new();
+                                                                    for l in lines
+                                                                        .iter()
+                                                                        .chain(lines2.iter())
+                                                                        .chain(lines3.iter())
+                                                                        .chain(lines4.iter())
+                                                                        .chain(lines5.iter())
+                                                                    {
+                                                                        if chat_ocr
+                                                                            ::mentions_spell(
+                                                                                l,
+                                                                            )
+                                                                        {
+                                                                            seen.push(
+                                                                                l.clone(),
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                    log_line(&format!(
+                                                                        "chat spell OCR unmatched: {seen:?}"
+                                                                    ));
+                                                                }
                                                             } else if changed_band {
                                                                 let mut seen: Vec<String> =
                                                                     Vec::new();
@@ -3111,6 +3178,12 @@ fn main() {
                     println!("{l}");
                 }
                 println!("events2: {:?}", chat_ocr::parse_spell_lines(&lines2));
+                let lines4 = chat_ocr::ocr_bgra_mode(w as i32, h as i32, &bgra, 4);
+                println!("--- warm mask ---");
+                for l in &lines4 {
+                    println!("{l}");
+                }
+                println!("events4: {:?}", chat_ocr::parse_spell_lines(&lines4));
             }
             Err(e) => println!("open failed: {e}"),
         }
