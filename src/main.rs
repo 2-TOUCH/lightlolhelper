@@ -1569,7 +1569,9 @@ mod overlay {
                 let cn = norm(champ);
                 let dist = if cn == ev_n
                     || (ev_n.len() >= 4 && cn.contains(&ev_n))
-                    || (cn.len() >= 4 && ev_n.contains(&cn))
+                    || (cn.len() >= 4
+                        && ev_n.contains(&cn)
+                        && ev_n.chars().count() <= cn.chars().count() + 3)
                 {
                     0
                 } else {

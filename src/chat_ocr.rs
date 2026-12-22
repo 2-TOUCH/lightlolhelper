@@ -102,31 +102,54 @@ fn edit_distance_str(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-fn find_spell(segment: &str) -> Option<&'static str> {
-    let n = letters_only(segment);
-    for k in SPELL_KEYS {
-        if n.contains(k) {
-            return Some(k);
+fn alpha_tokens(segment: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for c in segment.chars() {
+        if c.is_alphanumeric() {
+            cur.push(c);
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
         }
     }
-    // OCR often mangles a letter or two ("Fla h", "1gnite", "Smte"):
-    // accept a sliding window within edit distance 1 of the keyword.
-    for k in SPELL_KEYS {
-        let kl = k.len();
-        if kl < 4 {
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn find_spell(segment: &str) -> Option<&'static str> {
+    // Match whole words only. A sliding window over the joined letters
+    // ("sylashas" contains "lash") used to "find" flash inside unrelated
+    // chat lines such as "Sylas has stolen Varus's ultimate!".
+    let tokens: Vec<String> = alpha_tokens(segment)
+        .into_iter()
+        .map(|t| norm_for_spell(&t))
+        .filter(|t| t.chars().all(|c| c.is_ascii_alphabetic()))
+        .collect();
+    for tok in &tokens {
+        for k in SPELL_KEYS {
+            if tok == k {
+                return Some(k);
+            }
+        }
+    }
+    // OCR sometimes mangles one letter ("F1ash" is folded by norm_for_spell;
+    // "Flas", "Flasn", "1gnite" need a one-edit comparison). Only for spell
+    // names of five or more letters, whole word, to avoid "dark" -> "mark".
+    for tok in &tokens {
+        let len = tok.chars().count();
+        if len < 4 {
             continue;
         }
-        let mut start = 0usize;
-        while start < n.len() {
-            for len in [kl - 1, kl, kl + 1] {
-                if start + len <= n.len() {
-                    let sub = &n[start..start + len];
-                    if edit_distance_str(sub, k) <= 1 {
-                        return Some(k);
-                    }
-                }
+        for k in SPELL_KEYS {
+            let kl = k.chars().count();
+            if kl < 5 {
+                continue;
             }
-            start += 1;
+            if (len as isize - kl as isize).abs() <= 1 && edit_distance_str(tok, k) <= 1 {
+                return Some(k);
+            }
         }
     }
     None
@@ -267,9 +290,89 @@ fn strip_leading_stamp(raw: &str) -> Option<(String, String)> {
     }
 }
 
+/// Ping transcriptions that are never a "spell used" event, even when OCR
+/// glues a nearby "Flash" fragment onto them. "X has targeted Y - (Champion)"
+/// is a generic target ping, "signals ..." is a smart ping, etc.
+const NON_SPELL_EVENT_PHRASES: &[&str] = &[
+    "hastargeted",
+    "signals",
+    "isontheway",
+    "isasking",
+    "wantstopush",
+    "isdefending",
+    "isfallingback",
+    "enemyhasvision",
+    "isonakillingspree",
+    "isunstoppable",
+    "isdominating",
+    "isgodlike",
+    "islegendary",
+    "isonaramapage",
+    "isonfire",
+    "hasdraw",
+    "hasshutdown",
+    "hasslain",
+    "purchased",
+    "questcomplete",
+    "hasagreed",
+    "signalsretreat",
+    "needvision",
+    "assistance",
+];
+
+/// Words that show up as fake "champion names" when OCR loses the real one.
+const NON_CHAMPION_TOKENS: &[&str] = &[
+    "used", "use", "usd", "ust", "ysed", "has", "had", "have", "targeted", "target", "targetting",
+    "wait", "for", "the", "and", "with", "signals", "signal", "pings", "ping", "purchased",
+    "purchase", "quest", "complete", "completed", "cooldown", "ready", "range", "charges",
+    "charge", "enemy", "enemies", "vision", "way", "asking", "assistance", "push", "forward",
+    "defending", "falling", "back", "retreat", "missing", "slain", "shut", "down", "first",
+    "blood", "spree", "rampage", "unstoppable", "dominating", "godlike", "legendary", "fire",
+    "double", "triple", "quadra", "penta", "surrender", "agreed", "you", "your", "team", "all",
+    "chat", "enabled", "can", "only", "change", "this", "settings", "type", "help", "list",
+    "commands", "spotted", "level", "kills", "kill", "shop", "item", "items", "ally", "allied",
+    "turret", "structure", "inhibitor", "nexus", "dragon", "baron", "herald", "void", "grubs",
+    "scuttle", "crab", "monster", "spell", "spells", "ward", "wards", "recall", "status", "is",
+    "on", "in", "at", "to", "of", "a", "an",
+];
+
+fn champion_token_ok(s: &str) -> bool {
+    if s.chars().filter(|c| c.is_alphabetic()).count() < 3 {
+        return false;
+    }
+    let norm: String = s
+        .chars()
+        .flat_map(|c| c.to_lowercase())
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    if SPELL_KEYS.iter().any(|k| norm.contains(k)) {
+        return false;
+    }
+    for tok in s.split(|c: char| !(c.is_alphabetic() || c == '\'' || c == '.' || c == '&' || c == '-')) {
+        if tok.is_empty() {
+            continue;
+        }
+        let tl = tok.to_lowercase();
+        if NON_CHAMPION_TOKENS.contains(&tl.as_str()) || SPELL_KEYS.contains(&tl.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
 fn parse_chat_segment(seg: &str, stamp: &str, fallback_name: &str) -> Option<ChatSpell> {
     let seg = seg.trim();
     let spell = find_spell(seg)?;
+    // A merged timestamp segment can glue a spell word from another chat
+    // line onto a non-spell ping ("Sylas (Sylas) has targeted Malzahar -
+    // (Malzahar)" + "Flash"). Those pings are not spell-use events.
+    let seg_l_all = letters_only(seg);
+    if NON_SPELL_EVENT_PHRASES
+        .iter()
+        .any(|p| seg_l_all.contains(p))
+    {
+        return None;
+    }
     let (sender, message) = match (seg.find('('), seg.find(')')) {
         (Some(a), Some(b)) if b > a + 1 => {
             let sender_part = seg[a + 1..b].trim().to_string();
@@ -307,16 +410,17 @@ fn parse_chat_segment(seg: &str, stamp: &str, fallback_name: &str) -> Option<Cha
         }
     }
     let target_clean = clean_champ_name(&target);
-    let champ = if target_clean.chars().filter(|c| c.is_alphabetic()).count() >= 3 {
+    let fallback_clean = clean_champ_name(fallback_name);
+    let sender_clean = clean_champ_name(&sender);
+    let champ = if champion_token_ok(&target_clean) {
         target_clean
-    } else if clean_champ_name(fallback_name).chars().filter(|c| c.is_alphabetic()).count() >= 3 {
-        clean_champ_name(fallback_name)
+    } else if champion_token_ok(&fallback_clean) {
+        fallback_clean
+    } else if champion_token_ok(&sender_clean) {
+        sender_clean
     } else {
-        clean_champ_name(&sender)
-    };
-    if champ.chars().filter(|c| c.is_alphabetic()).count() < 3 {
         return None;
-    }
+    };
     let remaining = remaining_after_spell(seg, spell);
     let seg_l = letters_only(seg);
     let has_phrase = remaining.is_some()
@@ -389,18 +493,33 @@ pub fn parse_spell_lines(lines: &[String]) -> Vec<ChatSpell> {
     // 2) Line-by-line fallback (bare lines without timestamps, e.g. the raw pass
     // reading "Teemo used Flash" or "Nami used Flash" on its own).
     let mut cur_stamp = String::new();
+    let mut cur_stamp_ok = false;
     for raw in lines {
         let line = raw.trim();
         if line.is_empty() {
             continue;
         }
         let (stamp, body) = match strip_leading_stamp(line) {
-            Some((s, rest)) => (s, rest),
-            None => (cur_stamp.clone(), line.to_string()),
+            Some((s, rest)) => {
+                cur_stamp = s.clone();
+                // A non-spell ping line ("has targeted ...", "signals ...")
+                // must not lend its timestamp to a stray spell fragment on
+                // the next OCR line.
+                let rest_l = letters_only(&rest);
+                cur_stamp_ok = !NON_SPELL_EVENT_PHRASES
+                    .iter()
+                    .any(|p| rest_l.contains(p));
+                (s, rest)
+            }
+            None => {
+                let inherited = if cur_stamp_ok {
+                    cur_stamp.clone()
+                } else {
+                    String::new()
+                };
+                (inherited, line.to_string())
+            }
         };
-        if !stamp.is_empty() {
-            cur_stamp = stamp.clone();
-        }
         if let Some(ev) = parse_chat_segment(&body, &stamp, "") {
             merge(ev);
         }
@@ -804,4 +923,116 @@ pub fn ocr_bgra_mode(width: i32, height: i32, bgra: &[u8], mode: u8) -> Vec<Stri
 
 pub fn ocr_bgra(width: i32, height: i32, bgra: &[u8]) -> Vec<String> {
     ocr_bgra_mode(width, height, bgra, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    // 2026-12-23: "has targeted" ping line merged by OCR with a "Flash"
+    // fragment from another chat line produced a bogus Malzahar Flash event
+    // at 08:36 (the champion did not flash). A generic target ping is not a
+    // spell-use event, and a champion token that swallowed ping words must
+    // never be reported as an event.
+    #[test]
+    fn targeted_ping_merged_with_flash_fragment_is_not_an_event() {
+        let evs = parse_spell_lines(&lines(&[
+            "08:36 Sylas (Sylas) has targeted Malzahar - Malzahar",
+            "Ahri (Ahri): Malzahar Flash",
+        ]));
+        assert!(
+            !evs.iter().any(|e| e.stamp == "08:36"),
+            "targeted ping must not become a flash event: {evs:?}"
+        );
+        assert!(
+            !evs.iter()
+                .any(|e| e.champion.to_lowercase().contains("targeted")),
+            "champion must never be a ping verb: {evs:?}"
+        );
+    }
+
+    #[test]
+    fn targeted_ping_with_bare_flash_fragment_is_not_an_event() {
+        let evs = parse_spell_lines(&lines(&[
+            "08:36 Sylas (Sylas) has targeted Malzahar -",
+            "Flash",
+        ]));
+        assert!(
+            evs.is_empty(),
+            "has-targeted ping plus stray Flash must not create an event: {evs:?}"
+        );
+    }
+
+    #[test]
+    fn used_flash_ping_parses_with_sender_champion() {
+        let evs = parse_spell_lines(&lines(&["26:27 Sion (Sion):", "used Flash"]));
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        assert_eq!(evs[0].champion.to_lowercase(), "sion");
+        assert_eq!(evs[0].spell, "flash");
+        assert_eq!(evs[0].stamp, "26:27");
+    }
+
+    #[test]
+    fn wait_for_ping_parses_target_and_remaining() {
+        let evs = parse_spell_lines(&lines(&[
+            "24:34 Lillia (Lillia): Wait For Lillia Flash - 243s",
+        ]));
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        assert_eq!(evs[0].champion.to_lowercase(), "lillia");
+        assert_eq!(evs[0].spell, "flash");
+        assert_eq!(evs[0].remaining, Some(243));
+    }
+
+    #[test]
+    fn scoreboard_spell_ping_parses_target() {
+        let evs = parse_spell_lines(&lines(&["03:08 Darius (Darius): Yone Flash"]));
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        assert_eq!(evs[0].champion.to_lowercase(), "yone");
+        assert_eq!(evs[0].spell, "flash");
+        assert_eq!(evs[0].stamp, "03:08");
+    }
+
+    #[test]
+    fn bare_used_flash_without_name_is_not_an_event() {
+        let evs = parse_spell_lines(&lines(&["used Flash", "used Flash"]));
+        assert!(evs.is_empty(), "bare 'used Flash' has no champion: {evs:?}");
+    }
+
+    // "sylas has" contains "lash": the old sliding-window match turned these
+    // unrelated chat lines into Flash events for Sylas / Varus.
+    #[test]
+    fn sylas_stolen_ultimate_line_is_not_a_flash_event() {
+        let evs = parse_spell_lines(&lines(&[
+            "09:58 Sylas has stolen Varus's ultimate!",
+            "13:45 Sylas has stolen Malzahar's ultimate!",
+        ]));
+        assert!(evs.is_empty(), "stolen-ultimate lines are not spell events: {evs:?}");
+    }
+
+    // "Dark Seal" is one edit away from "mark" (snowball).
+    #[test]
+    fn dark_seal_purchase_is_not_a_mark_event() {
+        let evs = parse_spell_lines(&lines(&["03:36 Lillia (Lillia) purchased Dark Seal"]));
+        assert!(evs.is_empty(), "purchase line must not read as Mark: {evs:?}");
+    }
+
+    #[test]
+    fn split_sender_line_and_used_flash_still_parse() {
+        let evs = parse_spell_lines(&lines(&["26:27 Sion (Sion):", "used Flash"]));
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        assert_eq!(evs[0].champion.to_lowercase(), "sion");
+        assert_eq!(evs[0].stamp, "26:27");
+    }
+
+    #[test]
+    fn ocr_digit_fold_still_finds_flash() {
+        let evs = parse_spell_lines(&lines(&["12:08 Malzahar F1ash"]));
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        assert_eq!(evs[0].champion.to_lowercase(), "malzahar");
+        assert_eq!(evs[0].spell, "flash");
+    }
 }
