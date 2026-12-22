@@ -41,7 +41,7 @@ a compact CS/min, Gold/min and Kill participation panel plus minimap
 
 ## Install (Windows)
 
-1. Download [LightLoLHelper-Setup-1.0.1.exe](https://github.com/2-TOUCH/lightlolhelper/releases/download/v1.0.1/LightLoLHelper-Setup-1.0.1.exe)
+1. Download [LightLoLHelper-Setup-1.0.2.exe](https://github.com/2-TOUCH/lightlolhelper/releases/download/v1.0.2/LightLoLHelper-Setup-1.0.2.exe)
    from the [Releases page](https://github.com/2-TOUCH/lightlolhelper/releases) and run it
    (if SmartScreen warns because it is unsigned: More info → Run anyway).
 2. In the setup dialog pick your option — **Pin LightLoLHelper to the taskbar** —
@@ -57,7 +57,7 @@ a compact CS/min, Gold/min and Kill participation panel plus minimap
    `uninstall.ps1` in the installed folder (add `-RemoveSettings` to delete
    `%APPDATA%\lightlolhelper` too).
 
-Portable alternative: [LightLoLHelper-1.0.1-win64.zip](https://github.com/2-TOUCH/lightlolhelper/releases/download/v1.0.1/LightLoLHelper-1.0.1-win64.zip)
+Portable alternative: [LightLoLHelper-1.0.2-win64.zip](https://github.com/2-TOUCH/lightlolhelper/releases/download/v1.0.2/LightLoLHelper-1.0.2-win64.zip)
 — unzip and run `install.bat` (same result, no single exe).
 
 ## Run
@@ -97,10 +97,10 @@ third-party application and is not endorsed by Riot Games.
 - Rust toolchain targeting `x86_64-pc-windows-gnu` (windres needed for the
   version resource) and `cargo build --release`.
 - `powershell -File tools\make-dist.ps1` creates the plain `dist\LightLoLHelper\` folder.
-- `powershell -File tools\make-release.ps1` builds `release\LightLoLHelper-1.0.1-win64.zip`
-  (ready-to-install) and `release\LightLoLHelper-1.0.1-source.zip`.
+- `powershell -File tools\make-release.ps1` builds `release\LightLoLHelper-1.0.2-win64.zip`
+  (ready-to-install) and `release\LightLoLHelper-1.0.2-source.zip`.
 - `powershell -File tools\make-installer.ps1` builds the single-file installer
-  `release\LightLoLHelper-Setup-1.0.1.exe` (embeds the app + settings + uninstaller).
+  `release\LightLoLHelper-Setup-1.0.2.exe` (embeds the app + settings + uninstaller).
 - Release assets are built locally with these scripts and uploaded with
   `gh release upload`.
 

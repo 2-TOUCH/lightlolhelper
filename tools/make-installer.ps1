@@ -19,6 +19,6 @@ Pop-Location
 $rel = Join-Path $root 'release'
 New-Item -ItemType Directory -Force -Path $rel | Out-Null
 $src = Join-Path $root 'installer\target\release\lightlolhelper-setup.exe'
-$dst = Join-Path $rel 'LightLoLHelper-Setup-1.0.1.exe'
+$dst = Join-Path $rel 'LightLoLHelper-Setup-1.0.2.exe'
 Copy-Item $src $dst -Force
 Write-Output "installer: $dst ($((Get-Item $dst).Length) bytes)"

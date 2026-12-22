@@ -1,8 +1,8 @@
 1 ICON "assets\\icon.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,0,1,0
-PRODUCTVERSION 1,0,1,0
+FILEVERSION 1,0,2,0
+PRODUCTVERSION 1,0,2,0
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -10,12 +10,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Sammy"
       VALUE "FileDescription", "LightLoLHelper - League of Legends CS/gold overlay"
-      VALUE "FileVersion", "1.0.1"
+      VALUE "FileVersion", "1.0.2"
       VALUE "InternalName", "lightlolhelper"
       VALUE "LegalCopyright", "Local tool"
       VALUE "OriginalFilename", "lightlolhelper.exe"
       VALUE "ProductName", "LightLoLHelper Overlay"
-      VALUE "ProductVersion", "1.0.1"
+      VALUE "ProductVersion", "1.0.2"
     END
   END
   BLOCK "VarFileInfo"
