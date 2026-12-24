@@ -261,16 +261,30 @@ pub fn apply_pixel_cs(stats: &mut LiveStats) {
     if pixels::league_hwnd().is_null() {
         return;
     }
-    if let Some(crop) = pixels::grab_cs_region() {
-        if let Some(cs) = pixels::read_cs(&crop) {
-            // The API floors CS to the nearest 10, so a sane exact value is
-            // within [api_cs, api_cs + 9]; reject wild misreads.
-            let api_cs = stats.cs as u32;
-            if cs >= api_cs && cs <= api_cs + 15 {
-                stats.cs = cs as f64;
-                let mins = (stats.game_time / 60.0).max(0.0);
-                stats.cs_per_min = if mins > 0.0 { cs as f64 / mins } else { 0.0 };
+    // Screen BitBlt forces a DWM readback over the game, so read the CS
+    // digits at most ~1.2x/s and reuse the last exact value in between.
+    static CS_CACHE: std::sync::Mutex<Option<(std::time::Instant, u32)>> =
+        std::sync::Mutex::new(None);
+    let mut cache = CS_CACHE.lock().unwrap();
+    let stale = match *cache {
+        Some((t, _)) => t.elapsed() >= Duration::from_millis(800),
+        None => true,
+    };
+    if stale {
+        if let Some(crop) = pixels::grab_cs_region() {
+            if let Some(cs) = pixels::read_cs(&crop) {
+                *cache = Some((Instant::now(), cs as u32));
             }
+        }
+    }
+    if let Some((_, cs)) = *cache {
+        // The API floors CS to the nearest 10, so a sane exact value is
+        // within [api_cs, api_cs + 9]; reject wild misreads.
+        let api_cs = stats.cs as u32;
+        if cs >= api_cs && cs <= api_cs + 15 {
+            stats.cs = cs as f64;
+            let mins = (stats.game_time / 60.0).max(0.0);
+            stats.cs_per_min = if mins > 0.0 { cs as f64 / mins } else { 0.0 };
         }
     }
 }
@@ -1179,6 +1193,7 @@ mod overlay {
 
     static GHOST_SLOTS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
     static SLOT_KEYS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static SLOT_POS: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
 
     /// Draw one ghost marker (icon + age) into a small per-ghost layered
     /// window â€” far cheaper for DWM than one big minimap-sized layer.
@@ -1267,8 +1282,10 @@ mod overlay {
         let ghost_op = config().lock().unwrap().ghost_opacity;
         let slots = GHOST_SLOTS.lock().unwrap().clone();
         let mut keys = SLOT_KEYS.lock().unwrap();
+        let mut positions = SLOT_POS.lock().unwrap();
         if keys.len() != slots.len() {
             keys.resize(slots.len(), String::new());
+            positions.resize(slots.len(), (i32::MIN, i32::MIN));
         }
         let shown: Vec<&minimap::GhostView> = snap
             .ghosts
@@ -1280,23 +1297,41 @@ mod overlay {
             let hwnd = h as HWND;
             match (shown.get(i), map) {
                 (Some(g), Some((rx, ry, rw, rh))) => {
-                    // Age is quantised to 5 s buckets so each ghost only
-                    // re-uploads about once every five seconds.
+                    // Age is quantised to 5 s buckets and position is NOT
+                    // part of the surface key: an UpdateLayeredWindow with
+                    // per-pixel alpha over the game hitches a frame, so the
+                    // bitmap is only re-uploaded when the age label, icon or
+                    // map rect changes. Enemy movement is handled by moving
+                    // the window with SetWindowPos (no surface upload).
                     let age = (g.age_s / 5) * 5;
-                    let key = format!(
-                        "{rx},{ry},{rw},{rh},{:.4},{:.4},{age},{ghost_op}",
-                        g.x, g.y
-                    );
-                    if keys[i] != key {
-                        keys[i] = key;
-                        let size = minimap::ICON_DRAW as f32;
-                        let x = rx + (g.x * rw as f32 - size / 2.0) as i32;
-                        let y = ry + (g.y * rh as f32 - size / 2.0) as i32;
-                        if let Some(icon) = &g.icon {
+                    let size = minimap::ICON_DRAW as f32;
+                    let x = rx + (g.x * rw as f32 - size / 2.0) as i32;
+                    let y = ry + (g.y * rh as f32 - size / 2.0) as i32;
+                    if let Some(icon) = &g.icon {
+                        let key = format!(
+                            "{rw},{rh},{age},{ghost_op},{:p}",
+                            std::sync::Arc::as_ptr(icon)
+                        );
+                        if keys[i] != key {
+                            keys[i] = key;
+                            positions[i] = (x, y);
                             unsafe {
                                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                                 let shown_age = if age == 0 { g.age_s } else { age };
                                 slot_present(hwnd, x, y, shown_age, icon);
+                            }
+                        } else if positions[i] != (x, y) {
+                            positions[i] = (x, y);
+                            unsafe {
+                                SetWindowPos(
+                                    hwnd,
+                                    HWND_TOPMOST,
+                                    x,
+                                    y,
+                                    0,
+                                    0,
+                                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                                );
                             }
                         }
                     }
@@ -1304,6 +1339,7 @@ mod overlay {
                 _ => {
                     if !keys[i].is_empty() {
                         keys[i].clear();
+                        positions[i] = (i32::MIN, i32::MIN);
                         unsafe { ShowWindow(hwnd, SW_HIDE) };
                     }
                 }
@@ -2411,8 +2447,12 @@ mod overlay {
                                                 // Spell word seen but no roster
                                                 // row matched (dim or garbled
                                                 // champion name): retry with
-                                                // the autocontrast pass.
-                                                if !matched
+                                                // the autocontrast pass. Only
+                                                // on the fresh band read, not on
+                                                // the retry ticks — repeated
+                                                // multi-pass OCR hiccups the game.
+                                                if changed_band
+                                                    && !matched
                                                     && lines
                                                         .iter()
                                                         .any(|l| chat_ocr::mentions_spell(l))
