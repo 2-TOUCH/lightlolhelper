@@ -10,12 +10,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Sammy"
       VALUE "FileDescription", "LightLoLHelper - League of Legends CS/gold overlay"
-      VALUE "FileVersion", "1.0.2"
+      VALUE "FileVersion", "1.0.3"
       VALUE "InternalName", "lightlolhelper"
       VALUE "LegalCopyright", "Local tool"
       VALUE "OriginalFilename", "lightlolhelper.exe"
       VALUE "ProductName", "LightLoLHelper Overlay"
-      VALUE "ProductVersion", "1.0.2"
+      VALUE "ProductVersion", "1.0.3"
     END
   END
   BLOCK "VarFileInfo"
